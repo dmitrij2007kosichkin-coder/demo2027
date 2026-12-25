@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+#=============================================================================
+# check_module1.sh — проверка стенда, Модуль 1 (задания 1 и 2)
+#
+# Задание 1: имена (hostname -f) и адреса (ip -br a) Linux-машин
+# Задание 2: доступ в Интернет с ISP: ping ya.ru -I 172.16.1.1 / -I 172.16.2.1
+#
+# Скрипт ТОЛЬКО ЧИТАЕТ состояние машин — ничего не настраивает.
+# Рекомендуемое место запуска: HQ-SRV (видит все сегменты через OSPF/NAT).
+# На ISP: запустите с --task2 и M_IP["isp"]="local" (проверки без SSH).
+#
+# Использование:  bash check_module1.sh [--task1|--task2]
+# Зависимости: bash, ssh, ip, ping, timeout; для входа по паролю — sshpass:
+#   apt-get install -y sshpass
+#=============================================================================
+
+#=========================== НАСТРОЙКИ (ПРАВЬТЕ ЗДЕСЬ) =======================
+DOMAIN="au-team.irpo"
+DEF_USER="root"
+DEF_PASS="P@ssw0rd"        # пароль SSH (sshuser/root). "" -> вход по ключам
+DEF_PORT=22
+LOG_DIR="./check_logs"
+
+declare -A M_IP M_PORT M_USER M_PASS M_FQDN M_IFACES
+
+# Формат M_IFACES: "ИНТЕРФЕЙС=ОЖИДАНИЕ ..." (пары через пробел):
+#   10.10.100.2/27  — точный адрес с маской
+#   10.10.200.0/28  — любой адрес из этой сети (для DHCP-клиентов)
+#   10.10.100.2     — точный адрес, маска любая
+#   any             — любой IPv4 на интерфейсе
+# M_IP пустой -> машина пропускается (SKIP); "local" -> проверять локально.
+# M_FQDN пустой -> имя не проверяется.
+
+# --- ISP ---
+M_IP["isp"]="172.16.1.1"; M_PORT["isp"]=22; M_USER["isp"]="root"
+M_FQDN["isp"]=""          # в присланном фрагменте имя ISP не задаётся; впишите эталон при необходимости
+M_IFACES["isp"]="ens3=169.254.2.101/30 ens4=172.16.1.1/28 ens5=172.16.2.1/28"
+# ens3 (169.254.2.101/30) — адрес стенда: проверяем только наличие, не трогаем.
+
+# --- HQ-SRV ---
+M_IP["hq-srv"]="10.10.100.2"; M_PORT["hq-srv"]=2027; M_USER["hq-srv"]="sshuser"
+M_FQDN["hq-srv"]="hq-srv.$DOMAIN"
+M_IFACES["hq-srv"]="ens3=10.10.100.2/27"
+
+# --- HQ-SW ---
+M_IP["hq-sw"]="10.10.30.2"   # ВНИМАНИЕ: уточните адрес MGMT по таблице адресации!
+M_PORT["hq-sw"]=22; M_USER["hq-sw"]="root"
+M_FQDN["hq-sw"]="hq-sw.$DOMAIN"
+M_IFACES["hq-sw"]="MGMT=any" # впишите точный эталон, напр.: MGMT=10.10.30.2/29
+
+# --- HQ-CLI (адрес по DHCP из vl200) ---
+M_IP["hq-cli"]=""            # впишите выданный DHCP адрес, иначе SKIP
+M_PORT["hq-cli"]=22; M_USER["hq-cli"]="root"
+M_FQDN["hq-cli"]=""          # напр. hq-cli.$DOMAIN, если имя требуется методичкой
+M_IFACES["hq-cli"]="ens3=10.10.200.0/28"   # любой адрес из сети vl200 (/28)
+
+# --- BR-SRV ---
+M_IP["br-srv"]="10.20.20.2"; M_PORT["br-srv"]=2027; M_USER["br-srv"]="sshuser"
+M_FQDN["br-srv"]="br-srv.$DOMAIN"
+M_IFACES["br-srv"]="ens3=10.20.20.2/28"
+
+ORDER=("isp" "hq-srv" "hq-sw" "hq-cli" "br-srv")
+
+# --- Задание 2 ---
+PING_HOST="ya.ru"
+PING_SRC=("172.16.1.1" "172.16.2.1")
+PING_COUNT=4
+PING_WAIT=2
+
+#=========================== СЛУЖЕБНАЯ ЧАСТЬ =================================
+RUN1=1; RUN2=1
+case "${1:-}" in
+  --task1) RUN2=0 ;;
+  --task2) RUN1=0 ;;
+  -h|--help) echo "Использование: $0 [--task1|--task2]"; exit 0 ;;
+esac
+
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
+LOG_FILE="$LOG_DIR/check_$(date +%Y%m%d_%H%M%S).log"
+exec 3>>"$LOG_FILE"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  CP=$'\e[32m'; CF=$'\e[31m'; CW=$'\e[33m'; CS=$'\e[36m'; CN=$'\e[1m'; C0=$'\e[0m'
+else CP=""; CF=""; CW=""; CS=""; CN=""; C0=""; fi
+
+NP=0; NF=0; NW=0; NS=0
+HAVE_SSHPASS=0; command -v sshpass >/dev/null 2>&1 && HAVE_SSHPASS=1
+
+raw()  { printf '%s %s\n' "$(date '+%F %T')" "$*" >&3; }
+note() { printf '%s\n' "$*"; printf '%s\n' "$*" | sed 's/\x1b\[[0-9;]*m//g' >&3; }
+result() {
+  local st="$1" msg="$2" c=""
+  case "$st" in
+    PASS) NP=$((NP+1)); c=$CP ;; FAIL) NF=$((NF+1)); c=$CF ;;
+    WARN) NW=$((NW+1)); c=$CW ;; SKIP) NS=$((NS+1)); c=$CS ;;
+  esac
+  printf '%s[%-4s]%s %s\n' "$c" "$st" "$C0" "$msg"
+  printf '[%s] %s\n' "$st" "$msg" >&3
+}
+
+ip2int() { local IFS=.; read -r a b c d <<<"$1"; echo $(( (a<<24)|(b<<16)|(c<<8)|d )); }
+in_subnet() { # IP СЕТЬ/ПРЕФИКС
+  local ip net len mask
+  ip=$(ip2int "$1"); net=$(ip2int "${2%/*}"); len="${2#*/}"
+  mask=$(( (0xFFFFFFFF << (32-len)) & 0xFFFFFFFF ))
+  (( (ip & mask) == (net & mask) ))
+}
+is_local_ip() { ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/");print a[1]}' | grep -qx "$1"; }
+
+run_remote() { # МАШИНА КОМАНДА [ТАЙМАУТ_СЕК]
+  local m="$1" cmd="$2" tmo="${3:-25}" target="${M_IP[$1]}"
+  local wrapped="export LC_ALL=C; $cmd" out rc
+  [[ -z "$target" ]] && { raw "[$m] адрес не задан"; return 254; }
+  raw "[$m] CMD: $cmd"
+  if [[ "$target" == "local" ]] || is_local_ip "$target"; then
+    out=$(timeout "$tmo" bash -c "$wrapped" 2>&1); rc=$?
+    raw "[$m] LOCAL rc=$rc"
+  else
+    local user="${M_USER[$m]:-$DEF_USER}" port="${M_PORT[$m]:-$DEF_PORT}" pass="${M_PASS[$m]-$DEF_PASS}"
+    local -a opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+                   -o LogLevel=ERROR -o ConnectTimeout=8 -p "$port")
+    if [[ -n "$pass" && $HAVE_SSHPASS -eq 1 ]]; then
+      out=$(timeout "$tmo" sshpass -p "$pass" ssh "${opts[@]}" \
+            -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
+            "$user@$target" "$wrapped" 2>&1); rc=$?
+    else
+      out=$(timeout "$tmo" ssh -o BatchMode=yes "${opts[@]}" "$user@$target" "$wrapped" 2>&1); rc=$?
+    fi
+    raw "[$m] SSH $user@$target:$port rc=$rc"
+  fi
+  raw "$out"; raw "------------------------------------------------------------"
+  printf '%s' "$out"
+  return $rc
+}
+
+section() { # ТЕКСТ МАРКЕР — строки между маркером и следующим "==="
+  awk -v m="$2" 'index($0,m)==1{f=1;next} /^===/{f=0} f' <<<"$1"
+}
+ssh_fail_reason() { # RC ВЫВОД
+  if (( $1 == 124 )); then echo "таймаут подключения/выполнения"
+  elif grep -qi "permission denied" <<<"$2"; then echo "ошибка аутентификации (логин/пароль)"
+  else echo "нет соединения (сеть/SSH/маршрутизация)"; fi
+}
+
+#=========================== ЗАДАНИЕ 1 =======================================
+check_host() {
+  local m="$1" want_fqdn="${M_FQDN[$1]}" pairs="${M_IFACES[$1]}"
+  note ""
+  note "${CN}--- $m (${M_IP[$m]:-адрес не задан}) ---${C0}"
+  if [[ -z "${M_IP[$m]}" ]]; then
+    result SKIP "$m: адрес подключения не задан (M_IP) — проверьте вручную"
+    return
+  fi
+  local out rc
+  out=$(run_remote "$m" 'echo ===FQDN===; hostname -f 2>&1; echo ===STATIC===; hostname 2>&1; echo ===IPBR===; ip -br a 2>&1'); rc=$?
+  if ! grep -q '^===IPBR===' <<<"$out"; then
+    result FAIL "$m: доступ по SSH не получен — $(ssh_fail_reason "$rc" "$out")"
+    return
+  fi
+  # --- имя ---
+  if [[ -z "$want_fqdn" ]]; then
+    result SKIP "$m: имя не проверяется (M_FQDN пуст)"
+  else
+    local fqdn static
+    fqdn=$(section "$out" "===FQDN===" | grep -m1 .); fqdn="${fqdn%.}"; fqdn="${fqdn,,}"
+    static=$(section "$out" "===STATIC===" | grep -m1 .); static="${static%.}"; static="${static,,}"
+    if [[ "$fqdn" == "$want_fqdn" ]]; then
+      result PASS "$m: hostname -f = $fqdn"
+    elif [[ "$static" == "$want_fqdn" ]]; then
+      result PASS "$m: статическое имя = $static"
+      result WARN "$m: hostname -f вернул '$fqdn' — имя задано верно, но проверьте DNS/hosts"
+    else
+      result FAIL "$m: имя '$fqdn' (hostname: '$static'), ожидалось '$want_fqdn'"
+    fi
+  fi
+  # --- адреса ---
+  local ipbr pair iface want line state addrs flat a ok extras mode wint mask shown
+  ipbr=$(awk '/^===IPBR===/{f=1;next} f' <<<"$out")
+  for pair in $pairs; do
+    iface="${pair%%=*}"; want="${pair#*=}"
+    line=$(awk -v i="$iface" '$1==i' <<<"$ipbr")
+    if [[ -z "$line" ]]; then
+      result FAIL "$m: интерфейс $iface отсутствует"; continue
+    fi
+    state=$(awk '{print $2}' <<<"$line")
+    addrs=$(awk '{for(i=3;i<=NF;i++) if ($i !~ /:/) print $i}' <<<"$line")
+    flat=$(echo $addrs)
+    if [[ "$state" != "UP" && "$state" != "UNKNOWN" ]]; then
+      result FAIL "$m: $iface в состоянии $state (ожидался UP)"
+    fi
+    mode="exact"; ok=0; extras=""
+    if [[ "$want" == "any" ]]; then mode="any"
+    elif [[ "$want" == */* ]]; then
+      wint=$(ip2int "${want%/*}"); mask=$(( (0xFFFFFFFF << (32-${want#*/})) & 0xFFFFFFFF ))
+      (( (wint & mask) == wint )) && mode="net"   # адрес сети -> проверка попадания в подсеть
+    else mode="ip"; fi
+    for a in $addrs; do
+      case "$mode" in
+        any)   ok=1 ;;
+        exact) if [[ "$a" == "$want" ]]; then ok=1; else extras+="$a "; fi ;;
+        ip)    if [[ "$a" == "$want/"* ]]; then ok=1; else extras+="$a "; fi ;;
+        net)   if in_subnet "${a%/*}" "$want"; then ok=1; else extras+="$a "; fi ;;
+      esac
+    done
+    shown="$want"
+    [[ "$mode" == "any" ]] && shown="$flat"
+    [[ "$mode" == "net" ]] && shown="$flat (из $want)"
+    if (( ok )); then
+      result PASS "$m: $iface ($state): $shown"
+    else
+      result FAIL "$m: $iface: ожидался $want, найдено: ${flat:-нет IPv4}"
+    fi
+    [[ -n "$extras" ]] && result WARN "$m: $iface: лишние IPv4-адреса: $extras"
+  done
+}
+
+manual_block() {
+  note ""
+  note "${CN}=== РУЧНАЯ ПРОВЕРКА (EcoRouter / Ideco — hostname -f / ip -br a там нет) ===${C0}"
+  note "  hq-rtr: hostname hq-rtr, ip domain-name $DOMAIN; isp=172.16.1.2/28,"
+  note "          tunnel.0=10.10.10.1/30, vl100=10.10.100.1/27, vl200=10.10.200.1/28,"
+  note "          vl999=10.10.30.1/29   (адреса VLAN уточните по таблице адресации)"
+  note "  br-rtr: hostname br-rtr, ip domain-name $DOMAIN; isp=172.16.2.2/28,"
+  note "          tunnel.0=10.10.10.2/30, fw=10.20.10.1/30"
+  note "  br-fw:  имя br-fw.$DOMAIN (веб-интерфейс Ideco); oi0=10.20.10.2/30,"
+  note "          if0=10.20.20.1/28, if1 — сеть BR-CLI (уточните)"
+}
+
+#=========================== ЗАДАНИЕ 2 =======================================
+check_internet() {
+  note ""
+  note "${CN}=== ЗАДАНИЕ 2: доступ в Интернет с ISP (ping $PING_HOST) ===${C0}"
+  local cmd='echo ===DNS===; getent hosts '"$PING_HOST"' 2>&1' s out rc
+  for s in "${PING_SRC[@]}"; do
+    cmd+="; echo ===PING:$s===; ping -c $PING_COUNT -W $PING_WAIT -I $s $PING_HOST 2>&1; echo RC=\$?"
+  done
+  cmd+='; echo ===NAT===; iptables -t nat -S POSTROUTING 2>&1'
+  out=$(run_remote "isp" "$cmd" 60); rc=$?
+  if ! grep -q '^===PING:' <<<"$out"; then
+    for s in "${PING_SRC[@]}"; do
+      result FAIL "ISP: ping $PING_HOST -I $s — нет доступа к ISP ($(ssh_fail_reason "$rc" "$out"))"
+    done
+    return
+  fi
+  local dns_ok=1 natn sec prc recv
+  [[ -z "$(section "$out" "===DNS===" | grep -m1 .)" ]] && dns_ok=0
+  natn=$(section "$out" "===NAT===" | grep -c "MASQUERADE")
+  for s in "${PING_SRC[@]}"; do
+    sec=$(section "$out" "===PING:$s===")
+    prc=$(grep -oE '^RC=[0-9]+' <<<"$sec" | cut -d= -f2)
+    recv=$(grep -oE '[0-9]+ received' <<<"$sec" | grep -oE '[0-9]+')
+    if [[ "$prc" == "0" ]]; then
+      result PASS "ISP: ping $PING_HOST -I $s — ответов ${recv:-?}/$PING_COUNT"
+    else
+      result FAIL "ISP: ping $PING_HOST -I $s — нет ответа"
+      if grep -qi "cannot assign\|bind:" <<<"$sec"; then
+        result WARN "ISP: адрес $s не назначен интерфейсам ISP (см. задание 1)"
+      elif (( dns_ok == 0 )); then
+        result WARN "ISP: имя $PING_HOST не резолвится — проверьте DNS на ISP"
+      elif (( natn == 0 )); then
+        result WARN "ISP: в POSTROUTING нет правил MASQUERADE — проверьте NAT на ISP"
+      else
+        result WARN "ISP: проверьте маршрут по умолчанию на ISP и NAT/маршруты на HQ-RTR/BR-RTR"
+      fi
+    fi
+  done
+}
+
+#=========================== ОСНОВНОЙ БЛОК ===================================
+note "${CN}Проверка стенда «Модуль 1» — $(date '+%F %T')${C0}"
+note "Запущено на: $(hostname 2>/dev/null); журнал: $LOG_FILE"
+for b in ssh ip ping timeout awk sed grep; do
+  command -v "$b" >/dev/null 2>&1 || note "${CW}ВНИМАНИЕ: не найдена команда $b${C0}"
+done
+if (( HAVE_SSHPASS == 0 )) && [[ -n "$DEF_PASS" ]]; then
+  note "${CW}ВНИМАНИЕ: sshpass не найден — вход по паролю невозможен.${C0}"
+  note "Установите: apt-get install -y sshpass (или настройте ключи и DEF_PASS=\"\")"
+fi
+
+if (( RUN1 )); then
+  note ""
+  note "${CN}=== ЗАДАНИЕ 1: имена и IP-адреса (hostname -f, ip -br a) ===${C0}"
+  for m in "${ORDER[@]}"; do check_host "$m"; done
+  manual_block
+fi
+(( RUN2 )) && check_internet
+
+note ""
+note "${CN}=== ИТОГ ===${C0}"
+note "PASS=$NP  FAIL=$NF  WARN=$NW  SKIP=$NS"
+note "Подробный журнал (все команды и их вывод): $LOG_FILE"
+(( NF > 0 )) && exit 1 || exit 0
